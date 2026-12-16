@@ -9,6 +9,7 @@ smooth-pair checks used in the
 | [`pell_level_search.c`](pell_level_search.c) | The search program (C, GMP, OpenMP) |
 | [`a402105_from_hits.py`](a402105_from_hits.py) | Derives A402105 terms from the program's output, certifying only what the run covers |
 | `pell_hits_*.csv.zip` | Hit files from the production runs (see Runs) |
+| [`a002072_from_hits.py`](a002072_from_hits.py) | Cross-checks A002072 and A002071 against the hit files: for each r, the largest and the count of pairs whose greatest prime is at most prime(r), below the run's cap. Agreement certifies only that no larger such pair lies below the cap. |
 
 ## What it computes
 
