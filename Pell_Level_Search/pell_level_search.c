@@ -21,6 +21,9 @@
  *   - Walk x_{j+1} = 2 x1 x_j - x_{j-1} (and the same for y) while x_j <= CAP and
  *     j <= max(3, (p_S+1)/2) (Lehmer). Each x_j odd with y_j p_S-smooth is a hit.
  *
+ * 2026-12-18: a partial quotient >= 2^63 used to end the branch on the claim that the next
+ * convergent exceeds CAP. That holds only when CAP < 2^126 (a <= a0 <= h gives h_n >= 2^126);
+ * at --cap-n 44 CAP has 134 bits. Such branches now finish in GMP (branch_gmp).
  * Loop arithmetic is 192-bit fixed width (CAP < 2^188, i.e. log CAP < 130, about --cap-n 57).
  *
  * Build (Linux):  gcc -O3 -march=native -fopenmp -o pell_level_search pell_level_search.c -lgmp -lm
@@ -36,6 +39,9 @@
  *   --smooth S   record pairs whose largest prime is <= p_S (default 60)
  *   --part/--of  split every level's branch range into k contiguous parts and run part i
  *                (0-based), e.g. one part per machine
+ *   --recover    redo only the branches that the 192-bit shortcut used before 2026-12-18 could drop
+ *                (a partial quotient >= 2^63 while the convergent was <= CAP/2^63); output = the
+ *                missing hits only. Merge it with the earlier run's hits.
  *   --ckpt       progress file. Rerunning with the same arguments resumes after the
  *                last finished batch; hits are appended to --out.
  * Output CSV (same columns as iota_min_hits):
@@ -50,6 +56,13 @@
 #include <gmp.h>
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#ifndef BIGQ_BITS
+#define BIGQ_BITS 63        /* a partial quotient >= 2^BIGQ_BITS leaves the 64-bit multiply path */
+#endif
+#ifndef SLOWQ_LIMIT
+#define SLOWQ_LIMIT 1.0e15  /* double estimates of a above this go to the exact slow path */
 #endif
 
 typedef unsigned __int128 u128;
@@ -96,6 +109,9 @@ static u192 CAP;
 static mpz_t CAPZ;
 static int SM = 60;            /* smoothness level for recording */
 static int JMAX;               /* Lehmer index cap */
+static int RECOVER = 0;        /* --recover: redo only branches the pre-2026-12-18 shortcut could drop */
+static mpz_t HCUTZ, DLO, DHI;  /* HCUT = floor(CAP / 2^BIGQ_BITS); D window [DLO, DHI) */
+static u192 HCUT;
 static mpz_t PRIM[MAXP + 1];   /* PRIM[k] = P_k */
 
 typedef struct { char *buf; size_t len, cap; long hits; } outbuf;
@@ -130,39 +146,71 @@ static void hit(outbuf *o, int s, u64 bits, const mpz_t x, const mpz_t y, int j,
     free(line); free(ms); free(Ds); mpz_clears(m, pr, t, NULL);
 }
 
-typedef struct { unsigned long long skipped, fund_under_cap, slowq; double steps; } stats;
+typedef struct { unsigned long long skipped, fund_under_cap, slowq, bigq, examined; double steps; } stats;
 
 /* exact floor(N / Q) for the rare case of a huge partial quotient */
 static u64 slow_quot(u192 N, u192 Q, int *toobig) {
     mpz_t a, b; mpz_inits(a, b, NULL); mpz_from192(a, N); mpz_from192(b, Q);
     mpz_fdiv_q(a, a, b);
-    *toobig = mpz_sizeinbase(a, 2) > 63;
+    *toobig = mpz_sizeinbase(a, 2) > BIGQ_BITS;
     u64 r = *toobig ? 0 : (u64)mpz_get_ui(a);
     mpz_clears(a, b, NULL); return r;
 }
 
 static void finish(int s, u64 bits, const mpz_t D, const mpz_t h, int n, outbuf *o, stats *st);
 
+/* whole branch in GMP: used when a partial quotient is too large for the 192-bit kernel.
+ * Q_{n+1} = (D - P_{n+1}^2) / Q_n is computed directly (not by the fixed-width recurrence). */
+static void branch_gmp(int s, u64 bits, const mpz_t D, outbuf *o, stats *st) {
+    mpz_t a0, r, P, Q, h, hp, a, N, t, Pn;
+    mpz_inits(a0, r, P, Q, h, hp, a, N, t, Pn, NULL);
+    mpz_sqrtrem(a0, r, D);
+    int n = 1, ok = mpz_cmp(a0, CAPZ) <= 0;
+    mpz_set(P, a0); mpz_set(Q, r); mpz_set_ui(hp, 1); mpz_set(h, a0);
+    while (ok && mpz_cmp_ui(Q, 1) != 0) {
+        mpz_add(N, a0, P); mpz_fdiv_q(a, N, Q);
+        mpz_mul(t, a, h); mpz_add(t, t, hp);                   /* h_n */
+        if (mpz_cmp(t, CAPZ) > 0) { ok = 0; break; }           /* x1 >= h_n > CAP */
+        mpz_set(hp, h); mpz_set(h, t);
+        mpz_mul(Pn, a, Q); mpz_sub(Pn, Pn, P);
+        mpz_mul(t, Pn, Pn); mpz_sub(t, D, t); mpz_divexact(t, t, Q);
+        mpz_set(Q, t); mpz_set(P, Pn); n++;
+    }
+    if (ok) finish(s, bits, D, h, n, o, st);
+    mpz_clears(a0, r, P, Q, h, hp, a, N, t, Pn, NULL);
+}
+
 /* one branch, 192-bit kernel: D given exactly */
 static void branch(int s, u64 bits, const mpz_t D, mpz_t a0z, mpz_t rz, outbuf *o, stats *st) {
+    /* --recover: a partial quotient a >= 2^BIGQ_BITS satisfies a <= a0 <= h, and it can hide a
+     * convergent <= CAP only while h <= HCUT. So only 2^BIGQ_BITS <= a0 <= HCUT matters. */
+    if (RECOVER && (mpz_cmp(D, DLO) < 0 || mpz_cmp(D, DHI) >= 0)) return;
     mpz_sqrtrem(a0z, rz, D);
+    if (RECOVER) st->examined++;
     if (mpz_cmp(a0z, CAPZ) > 0) { st->skipped++; return; }   /* x1 > sqrt D > CAP */
     u192 a0 = to192(a0z);
     u192 P = a0, Q = to192(rz), Qp = U(1);                    /* P_1, Q_1, Q_0 */
     u192 hp = U(1), h = a0;                                   /* h_{-1}, h_0 */
     int n = 1, steps = 0;
     while (!(Q.w[0] == 1 && Q.w[1] == 0 && Q.w[2] == 0)) {
+        if (RECOVER && cmp192(h, HCUT) > 0) return;           /* any later big quotient overshoots CAP */
         u192 N = add192(a0, P);
         double qd = dbl192(N) / dbl192(Q);
         u64 a; u64 hi;
         u192 aQ;
-        if (qd < 1.0e15) {                                     /* estimate, then correct exactly */
+        if (qd < SLOWQ_LIMIT) {                                     /* estimate, then correct exactly */
             a = (u64)qd; aQ = mul192(Q, a, &hi);
             while (hi || cmp192(aQ, N) > 0) { a--; aQ = mul192(Q, a, &hi); }
             for (;;) { u192 t = add192(aQ, Q); if (cmp192(t, N) > 0) break; a++; aQ = t; }
         } else {
             int big; a = slow_quot(N, Q, &big); st->slowq++;
-            if (big) { st->steps += steps; return; }           /* a > 2^63: h_n > CAP anyway */
+            if (big) {                     /* a >= 2^BIGQ_BITS: h_n = a h + h' >= 2^(2 BIGQ_BITS), not always > CAP */
+                st->steps += steps; st->bigq++;
+#ifndef LEGACY_SHORTCUT
+                branch_gmp(s, bits, D, o, st);
+#endif
+                return;
+            }
             aQ = mul192(Q, a, &hi);
         }
         u192 ah = mul192(h, a, &hi);
@@ -174,6 +222,7 @@ static void branch(int s, u64 bits, const mpz_t D, mpz_t a0z, mpz_t rz, outbuf *
         hp = h; h = hn; Qp = Q; Q = Qn; P = Pn; n++; steps++;
     }
     st->steps += steps;
+    if (RECOVER) return;                   /* period ended with no big quotient: the normal run was right */
     mpz_t hz; mpz_init(hz); mpz_from192(hz, h);
     finish(s, bits, D, hz, n, o, st);
     mpz_clear(hz);
@@ -234,7 +283,7 @@ static void finish(int s, u64 bits, const mpz_t D, const mpz_t h, int n, outbuf 
 }
 
 int main(int argc, char **argv) {
-    int A = 0, B = 0, capn = -1, part = 0, of = 1, cbits = 20; double logcap = 0;
+    int A = 0, B = 0, capn = -1, part = 0, of = 1, cbits = 20, force192 = 0; double logcap = 0;
     const char *out = "pell_hits.csv", *ckpt = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--levels")) { A = atoi(argv[++i]); B = atoi(argv[++i]); }
@@ -246,6 +295,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--out")) out = argv[++i];
         else if (!strcmp(argv[i], "--ckpt")) ckpt = argv[++i];
         else if (!strcmp(argv[i], "--chunk-bits")) cbits = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--recover")) RECOVER = 1;
+        else if (!strcmp(argv[i], "--force192")) force192 = 1;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 1; }
     }
     if (A < 1 || B < A || B > 64 || (capn < 0 && logcap <= 0) || SM < B || SM > MAXP) {
@@ -265,7 +316,16 @@ int main(int argc, char **argv) {
     }
     if (mpz_sizeinbase(cz, 2) > 188) { fprintf(stderr, "CAP too large (needs < 2^188, log CAP < 130)\n"); return 1; }
     mpz_init_set(CAPZ, cz); CAP = to192(cz);
-    int use128 = mpz_sizeinbase(cz, 2) <= 126;
+    int use128 = mpz_sizeinbase(cz, 2) <= 126 && !force192;
+    mpz_inits(HCUTZ, DLO, DHI, NULL);
+    mpz_fdiv_q_2exp(HCUTZ, CAPZ, BIGQ_BITS); HCUT = to192(HCUTZ);
+    mpz_set_ui(DLO, 1); mpz_mul_2exp(DLO, DLO, 2 * BIGQ_BITS);
+    mpz_add_ui(DHI, HCUTZ, 1); mpz_mul(DHI, DHI, DHI);
+    if (RECOVER && (use128 || mpz_cmp(DLO, DHI) >= 0)) {
+        fprintf(stderr, "--recover: nothing to recover at this cap (the 128-bit kernel has no shortcut, "
+                        "or CAP < 2^(2*%d))\n", BIGQ_BITS);
+        return 0;
+    }
     if (use128) CAP128 = ((u128)CAP.w[1] << 64) | CAP.w[0];
     JMAX = (PR[SM - 1] + 1) / 2; if (JMAX < 3) JMAX = 3;
     time_t now = time(NULL); strftime(UTC, sizeof UTC, "%Y-%m-%dT%H:%M:%S+00:00", gmtime(&now));
@@ -289,7 +349,7 @@ int main(int argc, char **argv) {
         unsigned long long c0 = nchunks * part / of, c1 = nchunks * (part + 1) / of;
         if (rlev > s) continue;
         if (rlev == s) c0 = rnext > c0 ? rnext : c0;
-        stats tot = {0, 0, 0, 0}; long hits = 0; double t0 = 0;
+        stats tot = {0, 0, 0, 0, 0, 0}; long hits = 0; double t0 = 0;
 #ifdef _OPENMP
         t0 = omp_get_wtime();
         int nth = omp_get_max_threads();
@@ -302,7 +362,7 @@ int main(int argc, char **argv) {
             outbuf ob_all = {0};
             #pragma omp parallel
             {
-                outbuf ob = {0}; stats st = {0, 0, 0, 0};
+                outbuf ob = {0}; stats st = {0, 0, 0, 0, 0, 0};
                 mpz_t D, a0z, rz; mpz_inits(D, a0z, rz, NULL);
                 #pragma omp for schedule(dynamic, 1)
                 for (long long c = (long long)cs; c < (long long)ce; c++) {
@@ -321,6 +381,7 @@ int main(int argc, char **argv) {
                     if (ob.len) ob_add(&ob_all, ob.buf);
                     ob_all.hits += ob.hits;
                     tot.skipped += st.skipped; tot.fund_under_cap += st.fund_under_cap; tot.steps += st.steps; tot.slowq += st.slowq;
+                    tot.bigq += st.bigq; tot.examined += st.examined;
                 }
                 free(ob.buf); mpz_clears(D, a0z, rz, NULL);
             }
@@ -339,6 +400,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "D-level %2d (p=%d): %llu branches, %llu skipped (sqrt D > CAP), %llu fundamentals under CAP, "
                 "avg CF steps %.1f, %ld hits, %.1f s\n", s, PR[s - 1], nbr, (unsigned long long)tot.skipped,
                 (unsigned long long)tot.fund_under_cap, nbr > tot.skipped ? tot.steps / (nbr - tot.skipped) : 0.0, hits, dt);
+        fprintf(stderr, "D-level %2d: %llu big-quotient branches (a >= 2^%d)%s, %llu branches examined in the recovery window\n",
+                s, (unsigned long long)tot.bigq, BIGQ_BITS, RECOVER ? " redone in GMP" : "", (unsigned long long)tot.examined);
     }
     fclose(fo);
     return 0;
